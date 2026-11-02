@@ -14,12 +14,6 @@ private:
     // Matriz principal: [DIA] [PERIODO] [SALA] -
     std::vector<std::vector<std::vector<int>>> matriz;
 
-    // Condição H3 (conflitos) - verificação professor já tem aula no horário
-    std::vector<std::vector<std::vector<bool>>> matriz_professor_ocupado;
-
-    // condição H3 - verificação se a turma já tiver aula no horário
-    std::vector<std::vector<std::vector<bool>>> matriz_curriculo_ocupado;
-
     // Índices de TODOS os currículos de cada disciplina (relação N:N), calculados uma vez no construtor
     std::vector<std::vector<int>> curriculos_da_disciplina;
 

@@ -11,18 +11,6 @@ GradeHoraria::GradeHoraria(const Instancia& instancia) : inst(instancia) {
         )
     );
 
-    matriz_professor_ocupado.resize(inst.qtd_dias,
-        std::vector<std::vector<bool>>(inst.periodos_por_dia,
-            std::vector<bool>(inst.qtd_disciplinas, false)
-        )
-    );
-
-    matriz_curriculo_ocupado.resize(inst.qtd_dias,
-        std::vector<std::vector<bool>>(inst.periodos_por_dia,
-            std::vector<bool>(inst.qtd_curriculos, false)
-        )
-    );
-
     // Mapeia cada disciplina para todos os currículos que a incluem (uma disciplina pode estar em vários)
     curriculos_da_disciplina.resize(inst.qtd_disciplinas);
     for (int q = 0; q < inst.qtd_curriculos; ++q) {
@@ -91,11 +79,6 @@ bool GradeHoraria::alocar_aula(int dia, int periodo, int sala_indice, int discip
     }
 
     matriz[dia][periodo][sala_indice] = disciplina_indice;
-
-    for (int curr_indice : curriculos_da_disciplina[disciplina_indice]) {
-        matriz_curriculo_ocupado[dia][periodo][curr_indice] = true;
-    }
-
     return true;
 }
 
@@ -105,16 +88,8 @@ void GradeHoraria::remover_aula(int dia, int periodo, int sala_indice) {
         return;
     }
 
-    int disciplina_indice = matriz[dia][periodo][sala_indice];
-
-    if (disciplina_indice != -1) {
-        for (int curr_indice : curriculos_da_disciplina[disciplina_indice]) {
-            matriz_curriculo_ocupado[dia][periodo][curr_indice] = false;
-        }
-
-        // Libera o espaço na matriz principal
-        matriz[dia][periodo][sala_indice] = -1; 
-    }
+    // Libera o espaço na matriz principal (se já estava livre, continua livre)
+    matriz[dia][periodo][sala_indice] = -1;
 }
 
 int GradeHoraria::obter_disciplina_na_gaveta(int dia, int periodo, int sala_indice) const {
@@ -398,8 +373,6 @@ std::pair<bool, std::vector<int>> GradeHoraria::reconstruir(const std::vector<in
     }
 
     if ((int)nao_alocadas.size() > max_nao_alocadas) return {false, nao_alocadas};  // pior: mantém a grade atual
-    matriz.swap(nova.matriz);
-    matriz_professor_ocupado.swap(nova.matriz_professor_ocupado);
-    matriz_curriculo_ocupado.swap(nova.matriz_curriculo_ocupado);
+    matriz.swap(nova.matriz);  // só a grade muda: as tabelas (currículos, conflitos, H4) vêm da instância e são iguais
     return {true, nao_alocadas};
 }
