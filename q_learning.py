@@ -11,19 +11,26 @@ import json
 # AÇÕES QUE PODEM AGIR EM CADA FASE (máscara de ações), indexadas por viavel
 ACOES_POR_FASE = {
     0: [2, 5],        # Fase 1 (grade incompleta): reconstrução reativa (Geiger) ou reparo por conflitos (Müller)
-    1: [0, 1, 3, 4, 6],  # Fase 2 (grade completa): ações de otimização do custo
+    1: [1, 3, 4, 6],  # Fase 2 (grade completa): ações dirigidas; a perturbação (A0) entra pela dose, abaixo
 }
+
+# DOSES DE PERTURBAÇÃO da Fase 2: fração dos movimentos de um bloco que são perturbação (A0). Um segundo agente
+# escolhe a dose de cada bloco (intensidade da perturbação como ação: Zhang, Ng et al., 2025). Não há dose 0:
+# sem perturbação a busca estagna (com a política aleatória, 0% de A0 deu custo 90% maior que 20%)
+DOSES = [0.1, 0.2, 0.3, 0.4, 0.5]
 
 
 # A ESTRUTURA DO AGENTE DE Q-LEARNING
 class AgenteQLearning:
-    def __init__(self, num_acoes=4, alpha=0.1, gamma=0.9, epsilon=1.0, epsilon_min=0.01):
+    def __init__(self, num_acoes=4, alpha=0.1, gamma=0.9, epsilon=1.0, epsilon_min=0.01, acoes_validas=None):
         self.alpha = alpha
         self.gamma = gamma
         self.epsilon_inicial = epsilon
         self.epsilon = epsilon
         self.epsilon_min = epsilon_min
         self.num_acoes = num_acoes
+        # Ações que o agente pode escolher em cada estado (padrão: a máscara da fase do estado)
+        self.acoes_validas = acoes_validas or (lambda estado: ACOES_POR_FASE[estado[0]])
         
         # Q-Table baseada em dicionário: chave=(viavel, gargalo, estagnado) -> valor=[Q0, Q1, Q2, Q3]
         self.q_table = collections.defaultdict(lambda: [0.0] * num_acoes)
@@ -60,7 +67,7 @@ class AgenteQLearning:
 
     def escolher_acao(self, estado):
         """ Política Epsilon-Greedy restrita às ações que podem agir na fase do estado """
-        validas = ACOES_POR_FASE[estado[0]]
+        validas = self.acoes_validas(estado)
         if random.random() < self.epsilon:
             return random.choice(validas) # Exploração
 
@@ -72,13 +79,18 @@ class AgenteQLearning:
     def atualizar_politica(self, estado_antigo, acao, recompensa, estado_novo):
         """ Equação de Bellman (o máximo futuro considera só as ações válidas no novo estado) """
         q_antigo = self.q_table[estado_antigo][acao]
-        max_q_futuro = max(self.q_table[estado_novo][a] for a in ACOES_POR_FASE[estado_novo[0]])
+        max_q_futuro = max(self.q_table[estado_novo][a] for a in self.acoes_validas(estado_novo))
         self.q_table[estado_antigo][acao] = q_antigo + self.alpha * (recompensa + self.gamma * max_q_futuro - q_antigo)
 
     def atualizar_epsilon(self, progresso):
         """ Decaimento geométrico pela fração do orçamento já usada: ε_inicial em 0, ε_min em 1 """
         self.epsilon = max(self.epsilon_min,
                            self.epsilon_inicial * (self.epsilon_min / self.epsilon_inicial) ** progresso)
+
+def faixa_sem_melhora(blocos):
+    """ Estado do agente de dose: 0 = o último bloco achou um novo melhor custo; 1 = 1 a 4 blocos sem; 2 = 5 ou mais """
+    return 0 if blocos == 0 else (1 if blocos < 5 else 2)
+
 
 #  Geração gulosa - tenta preencher a grade o máximo possível e caso sobre aulas passa esse id
 def gerar_solucao_inicial_gulosa(grade, instancia):
@@ -407,9 +419,13 @@ def ler_argumentos():
     parser.add_argument("--iteracoes", type=int, help="para por iterações em vez de tempo (execução repetível)")
     parser.add_argument("--saida", help="padrão: resultados/<dataset>/<instancia>_seed<seed>.sol")
     parser.add_argument("--politica", choices=["qlearning", "aleatoria"], default="qlearning",
-                        help="aleatoria: escolhe ao acaso entre as ações válidas (ε fixo em 1), para comparação")
+                        help="aleatoria: ação e dose de perturbação escolhidas ao acaso (ε fixo em 1), para comparação")
     parser.add_argument("--episodio", type=int, default=1,
                         help="Fase 2: movimentos por decisão do agente (1 = decide a cada movimento)")
+    parser.add_argument("--bloco", type=int, default=100, help="Fase 2: movimentos por decisão de dose de perturbação")
+    parser.add_argument("--doses", type=lambda s: [float(x) for x in s.split(",")], default=DOSES,
+                        help="doses de perturbação que o agente de dose pode escolher (ex.: 0.1,0.2,0.3)")
+    parser.add_argument("--dose_fixa", type=float, help="controle: dose de perturbação fixa, sem o agente de dose")
     return parser.parse_args()
 
 # SAÍDA NO FORMATO DA COMPETIÇÃO
@@ -469,6 +485,8 @@ def main():
 
     grade = core_otimizador.GradeHoraria(instancia)
     agente = AgenteQLearning(num_acoes=7)
+    # Segundo agente: escolhe a dose de perturbação de cada bloco da Fase 2 (uma tabela Q só para essa decisão)
+    agente_dose = AgenteQLearning(num_acoes=len(args.doses), acoes_validas=lambda estado: range(len(args.doses)))
 
     # Dificuldade de cada disciplina para a IFS: domínio pequeno e muitos conflitos = difícil (estática, calculada uma vez)
     agente.dificuldade = [grade.tamanho_dominio(c) / max(1, grade.grau_conflitos(c)) for c in range(instancia.qtd_disciplinas)]
@@ -487,8 +505,9 @@ def main():
                         if professor[o] == professor[c] or set(agente.curriculos[o]) & set(agente.curriculos[c])}
                        for c in range(instancia.qtd_disciplinas)]
 
-    if args.politica == "aleatoria":
-        agente.epsilon_inicial = agente.epsilon_min = 1.0  # ε fica em 1 durante toda a execução
+    if args.politica == "aleatoria":  # ε fica em 1 durante toda a execução, nos dois agentes
+        agente.epsilon_inicial = agente.epsilon_min = 1.0
+        agente_dose.epsilon_inicial = agente_dose.epsilon_min = 1.0
 
     # 1. GERAÇÃO INICIAL
     aulas_pendentes = gerar_solucao_inicial_gulosa(grade, instancia)
@@ -504,14 +523,19 @@ def main():
     melhor_grade = copy.deepcopy(grade)  # cópia feita no C++
     melhor_em = time.perf_counter() - inicio  # segundo em que a melhor solução foi encontrada
     viavel_em = None  # (iteração, segundos) em que a grade ficou completa pela primeira vez
-    escolhas = {0: collections.Counter(), 1: collections.Counter()}  # decisões em cada fase (na Fase 2, episódios)
-    movimentos_fase2 = collections.Counter()  # Fase 2: movimentos aplicados, por ação
+    escolhas = {0: collections.Counter(), 1: collections.Counter()}  # decisões do agente de movimento em cada fase
+    movimentos_fase2 = collections.Counter()  # Fase 2: movimentos aplicados, por ação (a perturbação é a ação 0)
     melhoras_fase2 = collections.Counter()    # Fase 2: movimentos que baixaram o custo, por ação
+    escolhas_dose = collections.Counter()     # Fase 2: doses escolhidas (índice em args.doses)
     proximo_log = 0.05
 
     # EPISÓDIOS: na Fase 1 cada decisão vale 1 movimento; na Fase 2, --episodio movimentos (Zhang, Ng et al., 2025)
     estado_atual = agente.obter_estado(grade, len(aulas_pendentes), custo_anterior)
     restantes = 0  # movimentos que faltam no episódio atual (0 = hora de decidir)
+
+    # DOSE DE PERTURBAÇÃO (Fase 2): escolhida pelo agente de dose a cada bloco de --bloco movimentos
+    no_bloco, dose, blocos_sem_melhora = 0, 0.0, 0  # movimentos feitos no bloco, dose do bloco, blocos sem novo melhor
+    estado_dose = indice_dose = melhor_inicio_bloco = None
 
     iteracao = 0
     while True:
@@ -523,26 +547,42 @@ def main():
         if progresso >= 1:
             break
         iteracao += 1
+        fase2 = estado_atual[0] == 1
 
-        # 2. DECISÃO: só no início de cada episódio
-        if restantes == 0:
-            acao = agente.escolher_acao(estado_atual)
-            escolhas[estado_atual[0]][acao] += 1
-            restantes = args.episodio if estado_atual[0] == 1 else 1
-            pend_inicio, custo_inicio, alterou_ep = len(aulas_pendentes), custo_anterior, False
+        # 2. DOSE: no início de cada bloco da Fase 2, o agente de dose escolhe a fração de perturbação do bloco
+        if fase2 and no_bloco == 0:
+            estado_dose = faixa_sem_melhora(blocos_sem_melhora)
+            if args.dose_fixa is None:
+                indice_dose = agente_dose.escolher_acao(estado_dose)
+                dose = args.doses[indice_dose]
+                escolhas_dose[indice_dose] += 1
+            else:
+                dose = args.dose_fixa
+            melhor_inicio_bloco = melhor[1]
 
-        # 3. APLICA A AÇÃO (um movimento)
-        alterou = aplicar_heuristica_baixo_nivel(acao, grade, instancia, aulas_pendentes, agente)
-        alterou_ep = alterou_ep or alterou
-        restantes -= 1
+        # 3. UM MOVIMENTO: perturbação (sorteada pela dose, só na Fase 2) ou ação escolhida pelo agente de movimento
+        perturbar = fase2 and restantes == 0 and random.random() < dose
+        if perturbar:
+            acao_mov = 0
+            alterou = aplicar_heuristica_baixo_nivel(0, grade, instancia, aulas_pendentes, agente)
+        else:
+            if restantes == 0:  # decisão só no início de cada episódio
+                acao = agente.escolher_acao(estado_atual)
+                escolhas[estado_atual[0]][acao] += 1
+                restantes = args.episodio if fase2 else 1
+                pend_inicio, custo_inicio, alterou_ep = len(aulas_pendentes), custo_anterior, False
+            acao_mov = acao
+            alterou = aplicar_heuristica_baixo_nivel(acao, grade, instancia, aulas_pendentes, agente)
+            alterou_ep = alterou_ep or alterou
+            restantes -= 1
 
         # 4. ATUALIZA AS MÉTRICAS a cada movimento (o elitismo não espera o fim do episódio)
         qtd_pendentes_novo = len(aulas_pendentes)
         custo_novo = grade.calcular_total_penalidades()
-        if estado_atual[0] == 1:
-            movimentos_fase2[acao] += 1
+        if fase2:
+            movimentos_fase2[acao_mov] += 1
             if custo_novo < custo_anterior:
-                melhoras_fase2[acao] += 1
+                melhoras_fase2[acao_mov] += 1
 
         if (qtd_pendentes_novo, custo_novo) < melhor:
             melhor = (qtd_pendentes_novo, custo_novo)
@@ -551,8 +591,11 @@ def main():
         if qtd_pendentes_novo == 0 and viavel_em is None:
             viavel_em = (iteracao, time.perf_counter() - inicio)
 
-        # 5. FIM DO EPISÓDIO: RECOMPENSA, ESTAGNAÇÃO E APRENDIZADO
-        if restantes == 0:
+        # 5. FIM DO EPISÓDIO DO AGENTE DE MOVIMENTO: RECOMPENSA, ESTAGNAÇÃO E APRENDIZADO
+        if perturbar:
+            # A perturbação não é decisão do agente de movimento: ele só passa a decidir no estado novo
+            estado_atual = agente.obter_estado(grade, qtd_pendentes_novo, custo_novo)
+        elif restantes == 0:
             recompensa, houve_progresso = calcular_recompensa(estado_atual, alterou_ep, pend_inicio,
                                                               qtd_pendentes_novo, custo_inicio, custo_novo)
             if houve_progresso:
@@ -565,6 +608,18 @@ def main():
             agente.atualizar_epsilon(progresso)
             estado_atual = estado_novo
 
+        # 6. FIM DO BLOCO: o agente de dose recebe 1 se o bloco achou um novo melhor custo, 0 se não
+        if fase2:
+            no_bloco += 1
+            if no_bloco == args.bloco:
+                melhorou = melhor[1] < melhor_inicio_bloco
+                blocos_sem_melhora = 0 if melhorou else blocos_sem_melhora + 1
+                if args.dose_fixa is None:
+                    agente_dose.atualizar_politica(estado_dose, indice_dose, 1.0 if melhorou else 0.0,
+                                                   faixa_sem_melhora(blocos_sem_melhora))
+                    agente_dose.atualizar_epsilon(progresso)
+                no_bloco = 0
+
         custo_anterior = custo_novo
 
         # TERMINAL DE ACOMPANHAMENTO: uma linha a cada 5% do orçamento
@@ -572,7 +627,7 @@ def main():
             proximo_log += 0.05
             status = "VÁLIDA" if qtd_pendentes_novo == 0 else "INVÁLIDA"
             print(f"{time.perf_counter() - inicio:5.1f}s | Iter {iteracao} | Eps: {agente.epsilon:.3f} | "
-                  f"Pend: {qtd_pendentes_novo} | Status: {status} | Custo: {custo_novo} | "
+                  f"Dose: {dose:.0%} | Pend: {qtd_pendentes_novo} | Status: {status} | Custo: {custo_novo} | "
                   f"Melhor: pend={melhor[0]} custo={melhor[1]}")
 
     salvar_solucao_itc(caminho_saida, melhor_grade, instancia)  # única leitura célula a célula
@@ -589,6 +644,9 @@ def main():
     print("Mapeamento de Estados Aprendidos:")
     for estado, acoes in agente.q_table.items():
         print(f" -> Estado {estado}: Valores Q {acoes}")
+    print("Tabela Q da dose (estado: 0 = acabou de melhorar, 1 = 1 a 4 blocos sem, 2 = 5 ou mais):")
+    for estado, valores in sorted(agente_dose.q_table.items()):
+        print(f" -> Estado {estado}: " + " | ".join(f"{d:.0%}: {v:.3f}" for d, v in zip(args.doses, valores)))
     print("=" * 60)
 
     # Última linha: resumo em formato fixo, lido pelo experimentos.py
@@ -598,8 +656,11 @@ def main():
         "tempo_melhor": round(melhor_em, 2),
         "tempo_viavel": round(viavel_em[1], 2) if viavel_em else None,
         "pendentes": melhor[0], "custo": melhor[1], "episodio": args.episodio,
+        "bloco": args.bloco, "doses": args.doses, "dose_fixa": args.dose_fixa,
         "escolhas_fase1": dict(escolhas[0]), "escolhas_fase2": dict(escolhas[1]),
-        "movimentos_fase2": dict(movimentos_fase2), "melhoras_fase2": dict(melhoras_fase2)}))
+        "movimentos_fase2": dict(movimentos_fase2), "melhoras_fase2": dict(melhoras_fase2),
+        "escolhas_dose": dict(escolhas_dose),
+        "q_dose": {str(e): [round(v, 3) for v in q] for e, q in sorted(agente_dose.q_table.items())}}))
 
 
 if __name__ == "__main__":
