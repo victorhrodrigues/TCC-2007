@@ -18,8 +18,9 @@ dados/EarlyDatasets/
 dados/LateDatasets/
 dados/HiddenDatasets/
 
-# Arquivos marckdown
+# Arquivos marckdown (menos o README do repositório)
 *.md
+!README.md
 
 # Arquivos de contexto
 *.pdf
